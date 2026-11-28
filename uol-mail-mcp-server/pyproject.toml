@@ -1,0 +1,11 @@
+[project]
+name = "uol-mail-mcp-server"
+version = "0.1.0"
+description = "Authenticated UOL Mail IMAP MCP server with read-only defaults, prompt-injection boundaries, and optional Tailscale/OpenAI tunnel transport"
+readme = "../README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.1",
+    "mcp[cli]>=1.28.1,<2",
+    "uvicorn>=0.51.0,<1",
+]
