@@ -4,7 +4,7 @@ This image runs an authenticated Python Streamable HTTP MCP server for UOL Mail 
 
 ## Configuration
 
-Create a private Railway service from this repository using the repository root as its Root Directory and the root `Dockerfile` (`railway.json` sets the builder and restart policy).
+Create a private Railway service from this repository using the repository root as its Root Directory and the root `Dockerfile` (`.railway/railway.ts` defines the builder, restart policy, and `/data` volume with `variables: { managed: false }`).
 
 Attach a persistent volume at `/data` so Tailscale keeps its node state across redeploys.
 

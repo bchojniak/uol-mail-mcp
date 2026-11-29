@@ -109,6 +109,91 @@ class ImapClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             imap_client._validate_uid("12\r\nLOGOUT")
 
+    def test_snippet_extraction_and_fetch_summaries(self):
+        cfg = imap_client.MailConfig(
+            imap_host="imap.uol.com.br",
+            imap_port=993,
+            smtp_host="smtps.uol.com.br",
+            smtp_port=465,
+            username="user@uol.com.br",
+            password="secret",
+        )
+        client = imap_client.UolMailClient(cfg, retry_delay=0)
+        fake_conn = MagicMock()
+        fake_conn.select.return_value = ("OK", [b"1"])
+        fake_conn.uid.side_effect = [
+            ("OK", [b"55"]),
+            (
+                "OK",
+                [
+                    (
+                        b"1 (UID 55 FLAGS () RFC822.SIZE 800 BODY[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID CONTENT-TYPE)] {80}",
+                        b"Date: Sat, 28 Nov 2026 12:00:00 -0300\r\nFrom: loja@example.com\r\nTo: user@uol.com.br\r\nSubject: Pedido enviado\r\n\r\n",
+                    ),
+                    (
+                        b"1 (UID 55 BODY[TEXT]<0> {64}",
+                        b"--bound123\r\nContent-Type: text/html\r\n\r\n<p>Seu pedido <b>#99</b> saiu para entrega!</p>",
+                    ),
+                ],
+            ),
+        ]
+        with patch.object(client, "_connect_imap") as mock_connect:
+            mock_connect.return_value.__enter__.return_value = fake_conn
+            result = client.list_messages(limit=5, include_snippet=True)
+        self.assertEqual(len(result["messages"]), 1)
+        self.assertIn("Seu pedido #99 saiu para entrega!", result["messages"][0]["snippet"])
+
+    def test_transient_imap_error_retries_once(self):
+        cfg = imap_client.MailConfig(
+            imap_host="imap.uol.com.br",
+            imap_port=993,
+            smtp_host="smtps.uol.com.br",
+            smtp_port=465,
+            username="user@uol.com.br",
+            password="secret",
+        )
+        client = imap_client.UolMailClient(cfg, folder_cache_ttl=0, retry_delay=0)
+        good_conn = MagicMock()
+        good_conn.list.return_value = ("OK", [b'(\\HasNoChildren) "/" "INBOX"'])
+
+        calls = {"n": 0}
+
+        class FakeCtx:
+            def __enter__(self_inner):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise imaplib.IMAP4.abort("socket EOF")
+                return good_conn
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                return False
+
+        with patch.object(client, "_connect_imap", side_effect=lambda: FakeCtx()):
+            result = client.list_folders()
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(result["total"], 1)
+
+    def test_folder_list_cached_within_ttl(self):
+        cfg = imap_client.MailConfig(
+            imap_host="imap.uol.com.br",
+            imap_port=993,
+            smtp_host="smtps.uol.com.br",
+            smtp_port=465,
+            username="user@uol.com.br",
+            password="secret",
+        )
+        client = imap_client.UolMailClient(cfg, folder_cache_ttl=60, retry_delay=0)
+        fake_conn = MagicMock()
+        fake_conn.list.return_value = ("OK", [b'(\\HasNoChildren) "/" "INBOX"'])
+
+        with patch.object(client, "_connect_imap") as mock_connect:
+            mock_connect.return_value.__enter__.return_value = fake_conn
+            first = client.list_folders()
+            second = client.list_folders()
+        self.assertEqual(first["total"], 1)
+        self.assertEqual(second["total"], 1)
+        self.assertEqual(mock_connect.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

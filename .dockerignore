@@ -11,3 +11,5 @@
 **/.pytest_cache
 **/*.key
 **/*.pem
+**/.railway/node_modules
+**/.railway/.cac-migration.json

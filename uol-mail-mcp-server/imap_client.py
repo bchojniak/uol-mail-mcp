@@ -8,16 +8,19 @@ import email.policy
 import email.utils
 import imaplib
 import os
+import quopri
 import re
 import smtplib
 import ssl
+import threading
+import time
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from email.message import EmailMessage, Message
 from html.parser import HTMLParser
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, TypeVar
 
 from security import MAX_BODY_CHARS, MAX_INLINE_ATTACHMENT_BYTES, truncate_untrusted_text
 
@@ -27,6 +30,13 @@ DEFAULT_SMTP_HOST = "smtps.uol.com.br"
 DEFAULT_SMTP_PORT = 465
 DEFAULT_TIMEOUT_SECONDS = 30
 FALLBACK_SCAN_LIMIT = 200
+SNIPPET_FETCH_BYTES = 2048
+MAX_SNIPPET_CHARS = 240
+FOLDER_CACHE_TTL_SECONDS = 30.0
+IMAP_RETRY_DELAY_SECONDS = 0.35
+
+_T = TypeVar("_T")
+_TRANSIENT_IMAP_ERRORS = (imaplib.IMAP4.abort, ConnectionError, TimeoutError, OSError, ssl.SSLError)
 
 _IMAP_MONTHS = (
     "Jan",
@@ -270,6 +280,57 @@ def html_to_text(raw_html: str) -> str:
     return parser.text()
 
 
+def _extract_snippet_from_partial_body(raw_partial: bytes, max_chars: int = MAX_SNIPPET_CHARS) -> str:
+    """Convert a bounded BODY.PEEK[TEXT]<0.N> preview into readable plain text."""
+    if not raw_partial:
+        return ""
+    text = raw_partial.decode("utf-8", errors="replace")
+    # If multipart preamble/headers appear at the start of BODY[TEXT], strip MIME boundary headers.
+    lines = text.splitlines()
+    cleaned_lines: list[str] = []
+    in_part_headers = False
+    encoding = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("--") and len(stripped) >= 6:
+            in_part_headers = True
+            encoding = ""
+            continue
+        if in_part_headers:
+            if not stripped:
+                in_part_headers = False
+                continue
+            low = stripped.lower()
+            if low.startswith("content-transfer-encoding:"):
+                encoding = low.split(":", 1)[1].strip()
+            continue
+        cleaned_lines.append(line)
+    body = "\n".join(cleaned_lines).strip()
+    if not body:
+        return ""
+    if encoding == "base64":
+        compact = re.sub(r"\s+", "", body)
+        usable = compact[: (len(compact) // 4) * 4]
+        if usable:
+            try:
+                body = base64.b64decode(usable, validate=False).decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+    elif encoding == "quoted-printable" or "=\n" in body or "=3D" in body or "=C3=" in body:
+        try:
+            body = quopri.decodestring(body.encode("latin-1", errors="ignore")).decode(
+                "utf-8", errors="replace"
+            )
+        except Exception:
+            pass
+    if "<html" in body.lower() or "<body" in body.lower() or "<div" in body.lower() or "<p" in body.lower() or "<table" in body.lower():
+        body = html_to_text(body)
+    body = re.sub(r"\s+", " ", body).strip()
+    if len(body) > max_chars:
+        return body[: max_chars - 1].rstrip() + "…"
+    return body
+
+
 def _decode_part_text(part: Message) -> str:
     payload = part.get_payload(decode=True)
     if payload is None:
@@ -456,14 +517,65 @@ def _is_ascii(value: str) -> bool:
 
 
 class UolMailClient:
-    def __init__(self, config: Optional[MailConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[MailConfig] = None,
+        folder_cache_ttl: float = FOLDER_CACHE_TTL_SECONDS,
+        retry_delay: float = IMAP_RETRY_DELAY_SECONDS,
+    ) -> None:
         self._config = config
+        self._folder_cache_ttl = folder_cache_ttl
+        self._retry_delay = retry_delay
+        self._cache_lock = threading.Lock()
+        self._folder_cache: Optional[tuple[tuple[str, int, str], float, list[dict[str, Any]]]] = None
 
     @property
     def config(self) -> MailConfig:
         if self._config is None:
             return MailConfig.from_env()
         return self._config
+
+    def _run_readonly(self, operation: Callable[[imaplib.IMAP4_SSL], _T]) -> _T:
+        """Execute a read-only IMAP operation with one retry on transient network errors."""
+        last_error: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                with self._connect_imap() as conn:
+                    return operation(conn)
+            except _TRANSIENT_IMAP_ERRORS as exc:
+                last_error = exc
+                if attempt == 0:
+                    if self._retry_delay > 0:
+                        time.sleep(self._retry_delay)
+                    continue
+                raise
+        raise last_error  # pragma: no cover
+
+    def _get_cached_folders(self) -> Optional[list[dict[str, Any]]]:
+        if self._folder_cache_ttl <= 0:
+            return None
+        cfg = self.config
+        cache_key = (cfg.imap_host, cfg.imap_port, cfg.username)
+        now = time.monotonic()
+        with self._cache_lock:
+            if self._folder_cache is None:
+                return None
+            key, expires_at, items = self._folder_cache
+            if key == cache_key and now < expires_at:
+                return [dict(item) for item in items]
+            return None
+
+    def _set_cached_folders(self, folders: list[dict[str, Any]]) -> None:
+        if self._folder_cache_ttl <= 0:
+            return
+        cfg = self.config
+        cache_key = (cfg.imap_host, cfg.imap_port, cfg.username)
+        with self._cache_lock:
+            self._folder_cache = (
+                cache_key,
+                time.monotonic() + self._folder_cache_ttl,
+                [dict(item) for item in folders],
+            )
 
     @contextmanager
     def _connect_imap(self) -> Iterator[imaplib.IMAP4_SSL]:
@@ -484,22 +596,32 @@ class UolMailClient:
             except Exception:
                 pass
 
+    def _list_parsed_folders(self, conn: imaplib.IMAP4_SSL) -> list[dict[str, Any]]:
+        status, data = conn.list()
+        if status != "OK":
+            raise RuntimeError("IMAP LIST command failed")
+        folders: list[dict[str, Any]] = []
+        for item in data or []:
+            if not isinstance(item, bytes):
+                continue
+            parsed = _parse_list_line(item)
+            if parsed:
+                folders.append(parsed)
+        self._set_cached_folders(folders)
+        return folders
+
     def _resolve_imap_folder(self, conn: imaplib.IMAP4_SSL, folder: str) -> str:
         requested = folder.strip() or "INBOX"
         if requested.upper() == "INBOX":
             return "INBOX"
-        status, data = conn.list()
-        if status == "OK" and data:
-            for item in data:
-                if not isinstance(item, bytes):
-                    continue
-                parsed = _parse_list_line(item)
-                if not parsed:
-                    continue
-                if parsed["imap_name"] == requested or parsed["name"] == requested:
-                    return parsed["imap_name"]
-                if parsed["name"].casefold() == requested.casefold():
-                    return parsed["imap_name"]
+        folders = self._get_cached_folders()
+        if folders is None:
+            folders = self._list_parsed_folders(conn)
+        for parsed in folders:
+            if parsed["imap_name"] == requested or parsed["name"] == requested:
+                return parsed["imap_name"]
+            if parsed["name"].casefold() == requested.casefold():
+                return parsed["imap_name"]
         return encode_mutf7(requested)
 
     def _select_folder(
@@ -529,25 +651,29 @@ class UolMailClient:
         return counts
 
     def list_folders(self, include_counts: bool = False) -> dict[str, Any]:
-        with self._connect_imap() as conn:
-            status, data = conn.list()
-            if status != "OK":
-                raise RuntimeError("IMAP LIST command failed")
-            folders: list[dict[str, Any]] = []
-            for item in data or []:
-                if not isinstance(item, bytes):
-                    continue
-                parsed = _parse_list_line(item)
-                if not parsed:
-                    continue
-                if include_counts and parsed["selectable"]:
-                    parsed["counts"] = self._folder_status(conn, parsed["imap_name"])
-                folders.append(parsed)
+        if not include_counts:
+            cached = self._get_cached_folders()
+            if cached is not None:
+                return {"folders": cached, "total": len(cached)}
+
+        def op(conn: imaplib.IMAP4_SSL) -> dict[str, Any]:
+            folders = self._list_parsed_folders(conn)
+            if include_counts:
+                enriched = []
+                for parsed in folders:
+                    entry = dict(parsed)
+                    if entry["selectable"]:
+                        entry["counts"] = self._folder_status(conn, entry["imap_name"])
+                    enriched.append(entry)
+                return {"folders": enriched, "total": len(enriched)}
             return {"folders": folders, "total": len(folders)}
+
+        return self._run_readonly(op)
 
     def get_mailbox_status(self, folder: str = "INBOX") -> dict[str, Any]:
         cfg = self.config
-        with self._connect_imap() as conn:
+
+        def op(conn: imaplib.IMAP4_SSL) -> dict[str, Any]:
             imap_name = self._resolve_imap_folder(conn, folder)
             counts = self._folder_status(conn, imap_name)
             return {
@@ -560,44 +686,82 @@ class UolMailClient:
                 "unseen": counts.get("unseen"),
             }
 
+        return self._run_readonly(op)
+
     def _fetch_summaries(
-        self, conn: imaplib.IMAP4_SSL, uids: list[str], folder: str
+        self,
+        conn: imaplib.IMAP4_SSL,
+        uids: list[str],
+        folder: str,
+        include_snippet: bool = False,
     ) -> list[dict[str, Any]]:
         if not uids:
             return []
         uid_set = ",".join(uids)
-        fetch_query = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID CONTENT-TYPE)])"
+        if include_snippet:
+            fetch_query = (
+                f"(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID CONTENT-TYPE)] "
+                f"BODY.PEEK[TEXT]<0.{SNIPPET_FETCH_BYTES}>)"
+            )
+        else:
+            fetch_query = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID CONTENT-TYPE)])"
         status, data = conn.uid("FETCH", uid_set, fetch_query)
         if status != "OK":
             raise RuntimeError("IMAP FETCH failed")
 
         by_uid: dict[str, dict[str, Any]] = {}
+        current_uid: Optional[str] = None
         for item in data or []:
             if not isinstance(item, tuple) or len(item) < 2:
                 continue
-            meta, header_bytes = item[0], item[1]
-            if not isinstance(meta, bytes) or not isinstance(header_bytes, bytes):
+            meta, chunk_bytes = item[0], item[1]
+            if not isinstance(meta, bytes) or not isinstance(chunk_bytes, bytes):
                 continue
-            uid = _parse_fetch_uid(meta)
+            uid = _parse_fetch_uid(meta) or current_uid
             if not uid:
                 continue
-            flags = _parse_fetch_flags(meta)
-            size_bytes = _parse_fetch_size(meta)
-            msg = email.message_from_bytes(header_bytes, policy=email.policy.default)
-            ctype = _safe_header(msg, "Content-Type").lower()
-            by_uid[uid] = {
-                "uid": uid,
-                "folder": folder,
-                "date": _parse_date_iso(_safe_header(msg, "Date")),
-                "from": _safe_header(msg, "From"),
-                "to": _safe_header(msg, "To"),
-                "subject": _safe_header(msg, "Subject"),
-                "message_id": _safe_header(msg, "Message-ID") or None,
-                "flags": flags,
-                "unread": "\\Seen" not in flags,
-                "size_bytes": size_bytes,
-                "likely_has_attachments": "multipart/mixed" in ctype,
-            }
+            current_uid = uid
+            entry = by_uid.get(uid)
+            if entry is None:
+                flags = _parse_fetch_flags(meta)
+                entry = {
+                    "uid": uid,
+                    "folder": folder,
+                    "date": None,
+                    "from": "",
+                    "to": "",
+                    "subject": "",
+                    "message_id": None,
+                    "flags": flags,
+                    "unread": "\\Seen" not in flags,
+                    "size_bytes": _parse_fetch_size(meta),
+                    "likely_has_attachments": False,
+                }
+                if include_snippet:
+                    entry["snippet"] = ""
+                by_uid[uid] = entry
+            else:
+                flags = _parse_fetch_flags(meta)
+                if flags and not entry["flags"]:
+                    entry["flags"] = flags
+                    entry["unread"] = "\\Seen" not in flags
+                size_bytes = _parse_fetch_size(meta)
+                if size_bytes is not None and entry["size_bytes"] is None:
+                    entry["size_bytes"] = size_bytes
+
+            meta_upper = meta.upper()
+            if b"BODY[TEXT]" in meta_upper:
+                entry["snippet"] = _extract_snippet_from_partial_body(chunk_bytes)
+            else:
+                msg = email.message_from_bytes(chunk_bytes, policy=email.policy.default)
+                ctype = _safe_header(msg, "Content-Type").lower()
+                entry["date"] = _parse_date_iso(_safe_header(msg, "Date"))
+                entry["from"] = _safe_header(msg, "From")
+                entry["to"] = _safe_header(msg, "To")
+                entry["subject"] = _safe_header(msg, "Subject")
+                entry["message_id"] = _safe_header(msg, "Message-ID") or None
+                entry["likely_has_attachments"] = "multipart/mixed" in ctype
+
         return [by_uid[uid] for uid in uids if uid in by_uid]
 
     def _search_uids(
@@ -631,6 +795,7 @@ class UolMailClient:
         unread_only: bool = False,
         limit: int = 20,
         page: int = 0,
+        include_snippet: bool = False,
     ) -> dict[str, Any]:
         since_date = _parse_iso_date(since, "since") if since else None
         before_date = _parse_iso_date(before, "before") if before else None
@@ -661,7 +826,7 @@ class UolMailClient:
         full_criteria = base_criteria + text_criteria
         has_non_ascii = any(not _is_ascii(c) for c in full_criteria)
 
-        with self._connect_imap() as conn:
+        def op(conn: imaplib.IMAP4_SSL) -> dict[str, Any]:
             folder_display, _ = self._select_folder(conn, folder, readonly=True)
             used_fallback = False
             try:
@@ -674,13 +839,17 @@ class UolMailClient:
                 candidate_uids.reverse()
                 candidate_uids = candidate_uids[:FALLBACK_SCAN_LIMIT]
                 candidates = self._fetch_summaries(conn, candidate_uids, folder_display)
-                matched: list[dict[str, Any]] = []
-                for msg in candidates:
-                    if _matches_summary_filters(msg, text_filters):
-                        matched.append(msg)
+                matched = [
+                    msg for msg in candidates if _matches_summary_filters(msg, text_filters)
+                ]
                 total = len(matched)
                 start = page * limit
                 page_items = matched[start : start + limit]
+                if include_snippet and page_items:
+                    page_uids = [m["uid"] for m in page_items]
+                    page_items = self._fetch_summaries(
+                        conn, page_uids, folder_display, include_snippet=True
+                    )
                 return {
                     "folder": folder_display,
                     "messages": page_items,
@@ -696,7 +865,9 @@ class UolMailClient:
             total = len(uids)
             start = page * limit
             page_uids = uids[start : start + limit]
-            messages = self._fetch_summaries(conn, page_uids, folder_display)
+            messages = self._fetch_summaries(
+                conn, page_uids, folder_display, include_snippet=include_snippet
+            )
             return {
                 "folder": folder_display,
                 "messages": messages,
@@ -707,6 +878,8 @@ class UolMailClient:
                 "search_mode": "imap_utf8" if (has_non_ascii and not used_fallback) else "imap",
             }
 
+        return self._run_readonly(op)
+
     def list_messages(
         self,
         folder: str = "INBOX",
@@ -715,6 +888,7 @@ class UolMailClient:
         before: Optional[str] = None,
         limit: int = 20,
         page: int = 0,
+        include_snippet: bool = False,
     ) -> dict[str, Any]:
         return self.search_messages(
             folder=folder,
@@ -723,6 +897,7 @@ class UolMailClient:
             before=before,
             limit=limit,
             page=page,
+            include_snippet=include_snippet,
         )
 
     def _fetch_raw_message(
@@ -745,7 +920,8 @@ class UolMailClient:
         max_body_chars: int = MAX_BODY_CHARS,
     ) -> dict[str, Any]:
         clean_uid = _validate_uid(uid)
-        with self._connect_imap() as conn:
+
+        def op(conn: imaplib.IMAP4_SSL) -> dict[str, Any]:
             folder_display, _ = self._select_folder(conn, folder, readonly=True)
             raw_bytes, flags = self._fetch_raw_message(conn, clean_uid)
             return parse_email_message(
@@ -757,14 +933,18 @@ class UolMailClient:
                 max_body_chars=max_body_chars,
             )
 
+        return self._run_readonly(op)
+
     def get_attachment(
         self,
         uid: str,
         attachment_index: int,
         folder: str = "INBOX",
+        metadata_only: bool = False,
     ) -> dict[str, Any]:
         clean_uid = _validate_uid(uid)
-        with self._connect_imap() as conn:
+
+        def op(conn: imaplib.IMAP4_SSL) -> dict[str, Any]:
             folder_display, _ = self._select_folder(conn, folder, readonly=True)
             raw_bytes, _ = self._fetch_raw_message(conn, clean_uid)
             msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
@@ -774,16 +954,22 @@ class UolMailClient:
                     f"attachment_index {attachment_index} out of range (message has {len(attachments)} attachments)"
                 )
             meta, payload = attachments[attachment_index]
-            if len(payload) > MAX_INLINE_ATTACHMENT_BYTES:
-                raise ValueError(
-                    f"Attachment exceeds maximum size of {MAX_INLINE_ATTACHMENT_BYTES} bytes"
-                )
-            return {
+            result: dict[str, Any] = {
                 "uid": clean_uid,
                 "folder": folder_display,
                 **meta,
-                "data_base64": base64.b64encode(payload).decode("ascii"),
+                "inline_limit_bytes": MAX_INLINE_ATTACHMENT_BYTES,
             }
+            if metadata_only:
+                return result
+            if len(payload) > MAX_INLINE_ATTACHMENT_BYTES:
+                raise ValueError(
+                    f"Attachment exceeds maximum size of {MAX_INLINE_ATTACHMENT_BYTES} bytes; use metadata_only=true for details"
+                )
+            result["data_base64"] = base64.b64encode(payload).decode("ascii")
+            return result
+
+        return self._run_readonly(op)
 
     def mark_message_read(
         self, uid: str, folder: str = "INBOX", read: bool = True

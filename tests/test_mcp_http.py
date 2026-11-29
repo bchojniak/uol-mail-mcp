@@ -81,11 +81,20 @@ class McpHttpTests(unittest.TestCase):
                             },
                         )
 
-                        # 4. Restricted client cannot call list_messages (403)
+                        # 4. Restricted client only sees allowed tools in tools/list and cannot call list_messages (403)
                         restricted_headers = {
                             "X-UOL-Mail-MCP-Key": RESTRICTED_KEY,
                             "Accept": "application/json, text/event-stream",
                         }
+                        resp = await client.post(
+                            "/mcp",
+                            headers=restricted_headers,
+                            json={"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}},
+                        )
+                        self.assertEqual(resp.status_code, 200)
+                        restricted_tools = {t["name"] for t in resp.json()["result"]["tools"]}
+                        self.assertEqual(restricted_tools, {"get_mailbox_status"})
+
                         resp = await client.post(
                             "/mcp",
                             headers=restricted_headers,
@@ -120,6 +129,74 @@ class McpHttpTests(unittest.TestCase):
                         payload = structured.get("result", structured)
                         self.assertIn("security_notice", payload)
                         self.assertEqual(payload["data"]["total"], 1)
+
+                        # 6. Multimodal get_attachment returns ImageContent for images and EmbeddedResource for PDFs
+                        with patch.object(
+                            server_main.mail_client,
+                            "get_attachment",
+                            return_value={
+                                "uid": "42",
+                                "folder": "INBOX",
+                                "attachment_index": 0,
+                                "filename": "receipt.png",
+                                "content_type": "image/png",
+                                "size_bytes": 4,
+                                "content_id": None,
+                                "inline_limit_bytes": 5 * 1024 * 1024,
+                                "data_base64": "iVBORw==",
+                            },
+                        ):
+                            resp = await client.post(
+                                "/mcp",
+                                headers=headers,
+                                json={
+                                    "jsonrpc": "2.0",
+                                    "id": 4,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "get_attachment",
+                                        "arguments": {"uid": "42", "attachment_index": 0},
+                                    },
+                                },
+                            )
+                        self.assertEqual(resp.status_code, 200)
+                        att_content = resp.json()["result"]["content"]
+                        self.assertEqual(att_content[0]["type"], "text")
+                        self.assertEqual(att_content[1]["type"], "image")
+                        self.assertEqual(att_content[1]["mimeType"], "image/png")
+
+                        with patch.object(
+                            server_main.mail_client,
+                            "get_attachment",
+                            return_value={
+                                "uid": "42",
+                                "folder": "INBOX",
+                                "attachment_index": 1,
+                                "filename": "nota.pdf",
+                                "content_type": "application/pdf",
+                                "size_bytes": 10,
+                                "content_id": None,
+                                "inline_limit_bytes": 5 * 1024 * 1024,
+                                "data_base64": "JVBERi0=",
+                            },
+                        ):
+                            resp = await client.post(
+                                "/mcp",
+                                headers=headers,
+                                json={
+                                    "jsonrpc": "2.0",
+                                    "id": 5,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "get_attachment",
+                                        "arguments": {"uid": "42", "attachment_index": 1},
+                                    },
+                                },
+                            )
+                        self.assertEqual(resp.status_code, 200)
+                        pdf_content = resp.json()["result"]["content"]
+                        self.assertEqual(pdf_content[1]["type"], "resource")
+                        self.assertEqual(pdf_content[1]["resource"]["mimeType"], "application/pdf")
 
         asyncio.run(run())
 

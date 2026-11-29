@@ -10,3 +10,5 @@ data/
 *.pem
 .ruff_cache/
 .pytest_cache/
+.railway/node_modules/
+.railway/.cac-migration.json

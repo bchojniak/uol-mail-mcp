@@ -1,18 +1,30 @@
+import json
 import logging
+import mimetypes
 import os
 from typing import Any, Dict, Optional
+from urllib.parse import quote
 
 from access_control import AccessPolicy, ClientKeyMiddleware
 from imap_client import UolMailClient
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import (
+    BlobResourceContents,
+    CallToolResult,
+    EmbeddedResource,
+    ImageContent,
+    TextContent,
+    ToolAnnotations,
+)
 from security import (
     MAX_BODY_CHARS,
     MAX_PAGE,
     MAX_RESULTS_PER_CALL,
+    UNTRUSTED_CONTENT_NOTICE,
     protect_untrusted_result,
     require_bounded_int,
+    truncate_untrusted_text,
 )
 
 MCP_TRANSPORT = (
@@ -90,10 +102,13 @@ def list_messages(
     before: Optional[str] = None,
     limit: int = 20,
     page: int = 0,
+    include_snippet: bool = False,
 ) -> Dict[str, Any]:
     """List recent emails in a folder (newest first) without marking them as read.
 
     Copy a returned uid and folder into get_message to read the full email body.
+    Set include_snippet=true to include a short plain-text preview (up to 240 chars)
+    for each message without marking emails as read.
 
     Args:
         folder: Mailbox folder name (default "INBOX").
@@ -102,6 +117,7 @@ def list_messages(
         before: Optional ISO-8601 date (YYYY-MM-DD) for messages before this date.
         limit: Maximum messages per page (1-50, default 20).
         page: Zero-based page number (0-100, default 0).
+        include_snippet: Include a short plain-text preview per message (default false).
     """
     limit = require_bounded_int("limit", limit, 1, MAX_RESULTS_PER_CALL)
     page = require_bounded_int("page", page, 0, MAX_PAGE)
@@ -113,6 +129,7 @@ def list_messages(
             before=before,
             limit=limit,
             page=page,
+            include_snippet=include_snippet,
         )
     )
 
@@ -129,6 +146,7 @@ def search_messages(
     unread_only: bool = False,
     limit: int = 20,
     page: int = 0,
+    include_snippet: bool = False,
 ) -> Dict[str, Any]:
     """Search emails in a UOL Mail folder (newest first) without marking them as read.
 
@@ -143,6 +161,7 @@ def search_messages(
         unread_only: Return only unread messages when true.
         limit: Maximum messages per page (1-50, default 20).
         page: Zero-based page number (0-100, default 0).
+        include_snippet: Include a short plain-text preview per message (default false).
     """
     limit = require_bounded_int("limit", limit, 1, MAX_RESULTS_PER_CALL)
     page = require_bounded_int("page", page, 0, MAX_PAGE)
@@ -158,6 +177,7 @@ def search_messages(
             unread_only=unread_only,
             limit=limit,
             page=page,
+            include_snippet=include_snippet,
         )
     )
 
@@ -196,22 +216,61 @@ def get_attachment(
     uid: str,
     attachment_index: int,
     folder: str = "INBOX",
-) -> Dict[str, Any]:
-    """Download an email attachment as base64 by UID and attachment_index (max 5 MiB).
+    metadata_only: bool = False,
+) -> CallToolResult:
+    """Download an email attachment as native MCP media/resource content (max 5 MiB).
+
+    Returns metadata in JSON plus an inline ImageContent for PNG/JPEG/WebP/GIF images
+    or an EmbeddedResource (BlobResourceContents) for PDFs and other files.
+    Set metadata_only=true to inspect attachment details without downloading content.
 
     Args:
         uid: Numeric IMAP UID of the message.
         attachment_index: Zero-based index from get_message's attachments list.
         folder: Mailbox folder containing the message (default "INBOX").
+        metadata_only: Return attachment metadata without binary payload (default false).
     """
     attachment_index = require_bounded_int("attachment_index", attachment_index, 0, 50)
-    return protect_untrusted_result(
-        mail_client.get_attachment(
-            uid=uid,
-            attachment_index=attachment_index,
-            folder=folder,
-        )
+    raw = mail_client.get_attachment(
+        uid=uid,
+        attachment_index=attachment_index,
+        folder=folder,
+        metadata_only=metadata_only,
     )
+    encoded = raw.pop("data_base64", None)
+    filename = raw.get("filename")
+    if isinstance(filename, str):
+        raw["filename"] = truncate_untrusted_text(filename, 512)
+    guessed_mime, _ = mimetypes.guess_type(raw.get("filename") or "")
+    mime_type = raw.get("content_type") or guessed_mime or "application/octet-stream"
+    if mime_type == "application/octet-stream" and guessed_mime:
+        mime_type = guessed_mime
+    raw["content_type"] = mime_type
+    payload = {
+        "security_notice": UNTRUSTED_CONTENT_NOTICE,
+        **raw,
+    }
+    content: list[Any] = [TextContent(type="text", text=json.dumps(payload))]
+    if not metadata_only and encoded is not None:
+        if mime_type in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+            content.append(ImageContent(type="image", data=encoded, mimeType=mime_type))
+        else:
+            uri = (
+                f"uol-mail://folder/{quote(str(raw['folder']), safe='')}"
+                f"/message/{quote(str(raw['uid']), safe='')}"
+                f"/attachment/{attachment_index}"
+            )
+            content.append(
+                EmbeddedResource(
+                    type="resource",
+                    resource=BlobResourceContents(
+                        uri=uri,
+                        mimeType=mime_type,
+                        blob=encoded,
+                    ),
+                )
+            )
+    return CallToolResult(content=content, structuredContent=payload)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
