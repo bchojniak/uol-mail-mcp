@@ -48,16 +48,13 @@ class McpHttpTests(unittest.TestCase):
                     async with httpx.AsyncClient(
                         transport=transport, base_url="http://127.0.0.1:8000"
                     ) as client:
-                        # 1. Health check works without key
                         resp = await client.get("/healthz")
                         self.assertEqual(resp.status_code, 200)
                         self.assertEqual(resp.json(), {"ok": True})
 
-                        # 2. Anonymous MCP request rejected
                         resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
                         self.assertEqual(resp.status_code, 401)
 
-                        # 3. Authenticated tools/list exposes only the 6 read tools
                         headers = {
                             "X-UOL-Mail-MCP-Key": KEY,
                             "Accept": "application/json, text/event-stream",
@@ -81,7 +78,6 @@ class McpHttpTests(unittest.TestCase):
                             },
                         )
 
-                        # 4. Restricted client only sees allowed tools in tools/list and cannot call list_messages (403)
                         restricted_headers = {
                             "X-UOL-Mail-MCP-Key": RESTRICTED_KEY,
                             "Accept": "application/json, text/event-stream",
@@ -107,7 +103,6 @@ class McpHttpTests(unittest.TestCase):
                         )
                         self.assertEqual(resp.status_code, 403)
 
-                        # 5. Permitted tool wraps result with security_notice
                         with patch.object(
                             server_main.mail_client,
                             "list_folders",
@@ -130,7 +125,6 @@ class McpHttpTests(unittest.TestCase):
                         self.assertIn("security_notice", payload)
                         self.assertEqual(payload["data"]["total"], 1)
 
-                        # 6. Multimodal get_attachment returns ImageContent for images and EmbeddedResource for PDFs
                         with patch.object(
                             server_main.mail_client,
                             "get_attachment",
